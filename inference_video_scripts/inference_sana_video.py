@@ -330,9 +330,12 @@ def visualize(config, args, model, items, bs, sample_steps, cfg_scale):
 
         os.umask(0o000)
         for i, video in enumerate(videos):
-            save_file_name = f"{chunk['global_idx'][i]:03d}. {chunk['key'][i]}.mp4"
-            save_path = os.path.join(save_root, save_file_name)
-            writer = imageio.get_writer(save_path, fps=args.fps, codec="libx264", quality=8)
+            if getattr(args, "save_path", None) and bs == 1 and i == 0:
+                out_path = args.save_path
+            else:
+                save_file_name = f"{chunk['global_idx'][i]:03d}. {chunk['key'][i]}.mp4"
+                out_path = os.path.join(save_root, save_file_name)
+            writer = imageio.get_writer(out_path, fps=args.fps, codec="libx264", quality=8)
             for frame in video.numpy():
                 writer.append_data(frame)
             writer.close()
@@ -388,13 +391,22 @@ class SanaInference(SanaVideoConfig):
     stg_scale: float = 0.0
     apg_mode: str = "hw"
     num_cached_blocks: int = -1
+    prompt: Optional[str] = None
+    save_path: Optional[str] = None
 
 
-if __name__ == "__main__":
+_VIDEO_MODELS_READY = False
 
-    args = get_args()
-    config = args = pyrallis.parse(config_class=SanaInference, config_path=args.config)
 
+def setup_video_models(parsed_args: SanaInference) -> None:
+    """Load VAE, text encoder, and video DiT (call once before repeated generations)."""
+    global device, rank, config, args, model, vae, tokenizer, text_encoder, text_handler
+    global negative_caption_embs, negative_caption_embs_mask, negative_caption_token
+    global base_ratios, motion_prompt, latent_size_t, latent_size_h, latent_size_w
+    global weight_dtype, vae_dtype, flow_shift, sample_steps, cfg_scale, guidance_type, apg, other_kwargs
+    global base_model_frames, num_frames, image_encoder, image_processor, _VIDEO_MODELS_READY, accelerator
+
+    config = args = parsed_args
     args.image_size = config.model.image_size
     set_env(args.seed, args.image_size // config.vae.vae_downsample_rate)
 
@@ -532,6 +544,19 @@ if __name__ == "__main__":
     if config.task == "ltx" or config.task == "ti2v":
         args.sampling_algo = "flow_euler_ltx"
 
+    _VIDEO_MODELS_READY = True
+
+
+def execute_video_prompts(parsed_args: SanaInference) -> str:
+    """Run sampling for prompts configured on parsed_args (txt/json/--prompt)."""
+    global device, rank, config, args, model, vae, tokenizer, text_encoder, text_handler
+    global save_root, base_ratios, motion_prompt, latent_size_t, latent_size_h, latent_size_w
+    global weight_dtype, vae_dtype, flow_shift, sample_steps, cfg_scale, guidance_type, apg, other_kwargs
+    global base_model_frames, num_frames, prompts_dataloader, image_encoder, image_processor, accelerator
+
+    config = args = parsed_args
+    logger = get_root_logger()
+
     if args.work_dir is None:
         work_dir = (
             f"/{os.path.join(*args.model_path.split('/')[:-2])}"
@@ -545,7 +570,11 @@ if __name__ == "__main__":
 
     logger.info(colored(f"Saving videos at {img_save_dir}", "green"))
     dict_prompt = args.json_file is not None
-    if dict_prompt:
+    if args.prompt:
+        items = [args.prompt.strip()]
+        original_indices = [0]
+        args.dataset = args.dataset or "single_prompt"
+    elif dict_prompt:
         data_dict = json.load(open(args.json_file))
         all_items = list(data_dict.keys())
         logger.info(f"Eval first {min(args.sample_nums, len(all_items))}/{len(all_items)} samples")
@@ -614,8 +643,12 @@ if __name__ == "__main__":
 
     logger.info(f"Inference with {weight_dtype}, flow_shift: {flow_shift}")
 
-    save_root = create_save_root(args, dataset, epoch_name, step_name, sample_steps, num_frames)
-    os.makedirs(save_root, exist_ok=True)
+    if args.save_path:
+        save_root = os.path.dirname(os.path.abspath(args.save_path)) or "."
+        os.makedirs(save_root, exist_ok=True)
+    else:
+        save_root = create_save_root(args, dataset, epoch_name, step_name, sample_steps, num_frames)
+        os.makedirs(save_root, exist_ok=True)
     if args.if_save_dirname and args.gpu_id == 0:
         os.makedirs(f"{work_dir}/metrics", exist_ok=True)
         # save at work_dir/metrics/tmp_xxx.txt for metrics testing
@@ -647,3 +680,53 @@ if __name__ == "__main__":
         colored(f"{img_save_dir}", attrs=["bold"]),
         ".",
     )
+    return args.save_path if getattr(args, "save_path", None) else save_root
+
+
+def run_video_inference(parsed_args: SanaInference) -> str:
+    setup_video_models(parsed_args)
+    return execute_video_prompts(parsed_args)
+
+
+def run_single_video(
+    config_path: str,
+    model_path: str,
+    prompt: str,
+    save_path: str,
+    **kwargs,
+) -> str:
+    """Load models and write one mp4 (CLI / Gradio)."""
+    parsed = pyrallis.parse(config_class=SanaInference, config_path=config_path)
+    parsed.model_path = model_path
+    parsed.prompt = prompt
+    parsed.save_path = save_path
+    parsed.sample_nums = 1
+    parsed.start_index = 0
+    parsed.end_index = 1
+    parsed.dataset = kwargs.pop("dataset", "single_prompt")
+    for key, value in kwargs.items():
+        setattr(parsed, key, value)
+    return run_video_inference(parsed)
+
+
+def generate_video_cached(
+    parsed_args: SanaInference,
+    prompt: str,
+    save_path: str,
+) -> str:
+    """Generate one video using models loaded on parsed_args (call setup once)."""
+    global _VIDEO_MODELS_READY
+    if not _VIDEO_MODELS_READY:
+        setup_video_models(parsed_args)
+    parsed_args.prompt = prompt
+    parsed_args.save_path = save_path
+    parsed_args.sample_nums = 1
+    parsed_args.start_index = 0
+    parsed_args.end_index = 1
+    parsed_args.dataset = "single_prompt"
+    return execute_video_prompts(parsed_args)
+
+
+if __name__ == "__main__":
+    cli = get_args()
+    run_video_inference(pyrallis.parse(config_class=SanaInference, config_path=cli.config))

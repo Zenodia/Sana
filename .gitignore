@@ -1,4 +1,5 @@
 # Sana related files
+.env
 *_dev.py
 *_dev.sh
 .count.db

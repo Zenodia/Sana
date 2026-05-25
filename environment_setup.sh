@@ -24,6 +24,15 @@ CONDA_ENV=${1:-""}
 if [ -n "$CONDA_ENV" ]; then
     eval "$(conda shell.bash hook)"
 
+    # Newer conda requires explicit channel ToS acceptance in CI/Docker (non-interactive).
+    if conda tos --help &>/dev/null; then
+        for _ch in \
+            https://repo.anaconda.com/pkgs/main \
+            https://repo.anaconda.com/pkgs/r; do
+            conda tos accept --override-channels --channel "$_ch"
+        done
+    fi
+
     if conda env list | awk '{print $1}' | grep -qx "$CONDA_ENV"; then
         echo "[sana] conda env '$CONDA_ENV' already exists; reusing it."
     else
@@ -66,9 +75,13 @@ pip install -e .
 # it doesn't downgrade torch/numpy.
 pip install git+https://github.com/yyfz/Pi3.git --no-deps
 
-# flash-attn
-MAX_JOBS=${MAX_JOBS:-8} NVCC_THREADS=${NVCC_THREADS:-2} \
-    pip install --no-build-isolation "flash-attn>=2.7.0"
+# flash-attn (optional; set SKIP_FLASH_ATTN=true for Docker inference with attn_type=linear)
+if [ "${SKIP_FLASH_ATTN}" = "true" ]; then
+    echo "[sana] SKIP_FLASH_ATTN=true, skipping flash-attn install."
+else
+    MAX_JOBS=${MAX_JOBS:-8} NVCC_THREADS=${NVCC_THREADS:-2} \
+        pip install --no-build-isolation "flash-attn>=2.7.0"
+fi
 
 echo
 echo "[sana] Done. Activate with:  conda activate ${CONDA_ENV:-<your-env>}"

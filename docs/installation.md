@@ -64,13 +64,30 @@ image[0].save("sana.png")
 
 ## Optional: Docker
 
-```bash
-# Build Docker image
-docker build -t sana .
+Inference-only image (uses `environment_setup.sh sana` with Python 3.11 during build):
 
-# Run inference with Docker
-docker run --gpus all -it sana python scripts/inference.py
+```bash
+# 1) Build (no HF token needed)
+bash 0_docker_build.sh
+
+# 2) Runtime token — copy .env.example to .env and set HF_TOKEN=hf_...
+cp .env.example .env
+# Accept licenses on huggingface.co for google/shieldgemma-2b and google/gemma-2-2b-it
+
+# 3) Run (scripts load .env automatically)
+bash 0_docker_run_gradio.sh    # Image Gradio UI on port 7860
+bash 0_docker_run.sh           # batch image inference
+
+# SANA-Video Gradio (port 7861, api /run_video) — see Video Inference docs
+bash 0_docker_run_video_gradio.sh
+
+# Remote machine: call Gradio API (image or video)
+pip install gradio_client
+python scripts/gradio_remote_client.py --url http://SERVER:7860 --mode image --prompt "a cat"
+python scripts/gradio_remote_client.py --url http://SERVER:7861 --mode video --prompt-file scene.txt -o out.mp4
 ```
+
+Long prompts in the image UI are trimmed to the Gemma+CHI token budget (`PROMPT_CHUNK_STRATEGY=last|first|merge`). If Gradio shows "Error" but the terminal reaches 100% sampling, restart with `GRADIO_USE_SPACES_GPU=0` (default in Docker).
 
 ## Next Steps
 

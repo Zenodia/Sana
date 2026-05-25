@@ -21,6 +21,7 @@ import os
 import random
 import sqlite3
 import time
+import traceback
 import uuid
 from datetime import datetime
 
@@ -33,6 +34,12 @@ from torchvision.utils import make_grid, save_image
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from app import safety_check
+from app.prompt_utils import (
+    fit_prompt_for_inference,
+    fit_prompt_for_safety,
+    max_user_prompt_tokens,
+    split_prompt_chunks,
+)
 from app.sana_pipeline import SanaPipeline
 
 MAX_SEED = np.iinfo(np.int32).max
@@ -44,6 +51,10 @@ DEMO_PORT = int(os.getenv("DEMO_PORT", "15432"))
 os.environ["GRADIO_EXAMPLES_CACHE"] = "./.gradio/cache"
 COUNTER_DB = os.getenv("COUNTER_DB", ".count.db")
 ROOT_PATH = os.getenv("ROOT_PATH", None)
+# Hugging Face Spaces GPU queue breaks many local/Docker Gradio installs.
+USE_SPACES_GPU = os.getenv("GRADIO_USE_SPACES_GPU", "0") == "1"
+# When a prompt exceeds the text-encoder budget: last | first | merge (semicolon-joined, trimmed).
+PROMPT_CHUNK_STRATEGY = os.getenv("PROMPT_CHUNK_STRATEGY", "last")
 
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -233,9 +244,66 @@ def deselect():
     return gr.Gallery(selected_index=None)
 
 
+def _prepare_prompt_for_encoder(raw_prompt: str) -> str:
+    """Fit long prompts to Gemma + CHI token budget (see configs text_encoder.model_max_length)."""
+    if not raw_prompt or not torch.cuda.is_available():
+        return raw_prompt or ""
+
+    chi = pipe.config.text_encoder.chi_prompt
+    max_len = pipe.config.text_encoder.model_max_length
+    tokenizer = pipe.tokenizer
+
+    chunks = split_prompt_chunks(raw_prompt, tokenizer, chi, max_len)
+    if len(chunks) <= 1:
+        fitted, trimmed = fit_prompt_for_inference(raw_prompt, tokenizer, chi, max_len)
+        if trimmed:
+            limit = max_user_prompt_tokens(tokenizer, chi, max_len)
+            print(f"[Sana] Prompt trimmed to {limit} tokens for the text encoder ({len(fitted)} chars).")
+        return fitted
+
+    if PROMPT_CHUNK_STRATEGY == "first":
+        chosen = chunks[0]
+    elif PROMPT_CHUNK_STRATEGY == "merge":
+        chosen = "; ".join(chunks)
+        chosen, _ = fit_prompt_for_inference(chosen, tokenizer, chi, max_len)
+    else:
+        chosen = chunks[-1]
+
+    limit = max_user_prompt_tokens(tokenizer, chi, max_len)
+    print(
+        f"[Sana] Long prompt split into {len(chunks)} part(s); using '{PROMPT_CHUNK_STRATEGY}' "
+        f"segment ({limit} token budget, {len(chosen)} chars)."
+    )
+    return chosen
+
+
+def _tensors_to_pil_list(images) -> list:
+    if isinstance(images, torch.Tensor):
+        if images.dim() == 3:
+            images = images.unsqueeze(0)
+        tensors = [images[i] for i in range(images.shape[0])]
+    elif isinstance(images, list):
+        tensors = images
+    else:
+        raise TypeError(f"Unexpected pipe output type: {type(images)}")
+
+    out = []
+    for t in tensors:
+        arr = (
+            norm_ip(t.detach().float(), -1, 1)
+            .mul(255)
+            .add_(0.5)
+            .clamp_(0, 255)
+            .permute(1, 2, 0)
+            .to("cpu", torch.uint8)
+            .numpy()
+        )
+        out.append(Image.fromarray(arr.astype(np.uint8)))
+    return out
+
+
 @torch.no_grad()
 @torch.inference_mode()
-@spaces.GPU(enable_queue=True)
 def generate(
     prompt: str = None,
     negative_prompt: str = "",
@@ -250,63 +318,60 @@ def generate(
     flow_dpms_inference_steps: int = 20,
     randomize_seed: bool = False,
 ):
-    write_inference_count(num_imgs)
-    global INFER_SPEED
-    # seed = 823753551
-    seed = int(randomize_seed_fn(seed, randomize_seed))
-    generator = torch.Generator(device=device).manual_seed(seed)
-    print(f"PORT: {DEMO_PORT}, model_path: {model_path}")
-    if safety_check.is_dangerous(safety_checker_tokenizer, safety_checker_model, prompt, threshold=0.2):
-        prompt = "A red heart."
+    try:
+        write_inference_count(num_imgs)
+        global INFER_SPEED
+        seed = int(randomize_seed_fn(seed, randomize_seed))
+        generator = torch.Generator(device=device).manual_seed(seed)
+        print(f"PORT: {DEMO_PORT}, model_path: {model_path}")
 
-    print(prompt)
+        raw_prompt = (prompt or "").strip()
+        safe_prompt, safety_trimmed = fit_prompt_for_safety(raw_prompt, safety_checker_tokenizer)
+        if safety_trimmed:
+            print("[Sana] Safety checker uses a truncated copy of the prompt (token limit).")
+        if safety_check.is_dangerous(safety_checker_tokenizer, safety_checker_model, safe_prompt, threshold=0.2):
+            raw_prompt = "A red heart."
 
-    num_inference_steps = flow_dpms_inference_steps
-    guidance_scale = flow_dpms_guidance_scale
-    pag_guidance_scale = flow_dpms_pag_guidance_scale
+        raw_prompt = _prepare_prompt_for_encoder(raw_prompt)
+        print(raw_prompt)
 
-    if not use_negative_prompt:
-        negative_prompt = None  # type: ignore
-    prompt, negative_prompt = apply_style(style, prompt, negative_prompt)
+        num_inference_steps = flow_dpms_inference_steps
+        guidance_scale = flow_dpms_guidance_scale
+        pag_guidance_scale = flow_dpms_pag_guidance_scale
 
-    pipe.progress_fn(0, desc="Sana Start")
+        if not use_negative_prompt:
+            negative_prompt = None  # type: ignore
+        prompt, negative_prompt = apply_style(style, raw_prompt, negative_prompt)
 
-    time_start = time.time()
-    images = pipe(
-        prompt=prompt,
-        height=height,
-        width=width,
-        negative_prompt=negative_prompt,
-        guidance_scale=guidance_scale,
-        pag_guidance_scale=pag_guidance_scale,
-        num_inference_steps=num_inference_steps,
-        num_images_per_prompt=num_imgs,
-        generator=generator,
-    )
+        pipe.progress_fn(0, desc="Sana Start")
 
-    pipe.progress_fn(1.0, desc="Sana End")
-    INFER_SPEED = (time.time() - time_start) / num_imgs
-
-    img = [
-        Image.fromarray(
-            norm_ip(img, -1, 1)
-            .mul(255)
-            .add_(0.5)
-            .clamp_(0, 255)
-            .permute(1, 2, 0)
-            .to("cpu", torch.uint8)
-            .numpy()
-            .astype(np.uint8)
+        time_start = time.time()
+        images = pipe(
+            prompt=prompt,
+            height=height,
+            width=width,
+            negative_prompt=negative_prompt,
+            guidance_scale=guidance_scale,
+            pag_guidance_scale=pag_guidance_scale,
+            num_inference_steps=num_inference_steps,
+            num_images_per_prompt=num_imgs,
+            generator=generator,
         )
-        for img in images
-    ]
 
-    torch.cuda.empty_cache()
+        pipe.progress_fn(1.0, desc="Sana End")
+        INFER_SPEED = (time.time() - time_start) / num_imgs
 
-    return (
-        img,
-        seed,
-    )
+        img = _tensors_to_pil_list(images)
+        torch.cuda.empty_cache()
+
+        return img, seed
+    except Exception:
+        traceback.print_exc()
+        raise
+
+
+if USE_SPACES_GPU:
+    generate = spaces.GPU(enable_queue=True)(generate)
 
 
 model_size = "1.6" if "1600M" in args.model_path else "0.6"
@@ -369,7 +434,7 @@ with gr.Blocks(css=css, title="Sana", delete_cache=(86400, 86400)) as demo:
             container=False,
             submit_btn="Run",
         )
-        result = gr.Gallery(label="Result", show_label=False, format="webp", height=600)
+        result = gr.Gallery(label="Result", show_label=False, format="png", height=600)
     with gr.Accordion("Advanced options", open=False):
         with gr.Group():
             with gr.Row(visible=True):
@@ -498,8 +563,6 @@ with gr.Blocks(css=css, title="Sana", delete_cache=(86400, 86400)) as demo:
         ],
         outputs=[result, seed],
         api_name="run",
-    ).then(
-        fn=lambda: gr.Gallery(selected_index=0), inputs=None, outputs=result, js=True
     )
     gr.HTML(
         value="<p style='text-align: center; font-size: 14px;'>Useful link: <a href='https://accessibility.mit.edu'>MIT Accessibility</a></p>"
